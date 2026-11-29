@@ -401,6 +401,20 @@ impl CaptureJob {
   }
 }
 
+/// Only the current job may remove its registration or report a capture failure.
+/// A stopped/replaced thread can finish after a new job has reused the same id.
+fn finish_capture_job(
+  jobs: &mut HashMap<String, CaptureJob>,
+  id: &str,
+  stop: &Arc<AtomicBool>,
+) -> bool {
+  if !jobs.get(id).is_some_and(|job| Arc::ptr_eq(&job.stop, stop)) {
+    return false;
+  }
+  jobs.remove(id);
+  !stop.load(Ordering::Relaxed)
+}
+
 struct CaptureConfig {
   id: String,
   target: CaptureTarget,
@@ -636,7 +650,11 @@ fn spawn_capture(
       Ok(())
     })();
 
-    jobs_bg.lock().unwrap().remove(&cfg.id);
+    // Keep registration and notification ordered against START_CAPTURE / STOP_CAPTURE.
+    let mut jobs = jobs_bg.lock().unwrap();
+    if !finish_capture_job(&mut jobs, &cfg.id, &stop_bg) {
+      return;
+    }
     let _ = handle.post(
       &cfg.subscriber,
       "CAPTURE_ENDED",
@@ -831,4 +849,50 @@ fn main() -> io::Result<()> {
   }
 
   actor.run_stdio()
+}
+
+#[cfg(test)]
+mod capture_job_tests {
+  use super::*;
+
+  fn register(jobs: &mut HashMap<String, CaptureJob>, stop: &Arc<AtomicBool>) {
+    jobs.insert(
+      "workspace".into(),
+      CaptureJob {
+        stop: Arc::clone(stop),
+        #[cfg(target_os = "linux")]
+        kde_stream: None,
+      },
+    );
+  }
+
+  #[test]
+  fn replaced_job_cannot_remove_or_report_failure_for_its_successor() {
+    let old = Arc::new(AtomicBool::new(true));
+    let current = Arc::new(AtomicBool::new(false));
+    let mut jobs = HashMap::new();
+    register(&mut jobs, &current);
+    assert!(!finish_capture_job(&mut jobs, "workspace", &old));
+    assert!(Arc::ptr_eq(&jobs["workspace"].stop, &current));
+    assert!(finish_capture_job(&mut jobs, "workspace", &current));
+    assert!(jobs.is_empty());
+  }
+
+  #[test]
+  fn intentional_stop_does_not_report_a_failure() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut jobs = HashMap::new();
+    register(&mut jobs, &stop);
+    jobs.remove("workspace").unwrap().cancel();
+    assert!(!finish_capture_job(&mut jobs, "workspace", &stop));
+  }
+
+  #[test]
+  fn cancelled_registered_job_is_removed_without_reporting_failure() {
+    let stop = Arc::new(AtomicBool::new(true));
+    let mut jobs = HashMap::new();
+    register(&mut jobs, &stop);
+    assert!(!finish_capture_job(&mut jobs, "workspace", &stop));
+    assert!(jobs.is_empty());
+  }
 }
