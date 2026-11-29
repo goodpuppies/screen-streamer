@@ -1,10 +1,13 @@
 use std::{
-    cell::Cell,
-    os::fd::OwnedFd,
+    cell::{Cell, RefCell},
+    collections::HashSet,
+    os::fd::{BorrowedFd, OwnedFd},
+    os::unix::net::UnixDatagram,
     rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicU8},
         mpsc::{self, sync_channel, SyncSender},
+        Arc,
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -23,7 +26,8 @@ use pw::{
             video::VideoFormat,
             ParamType,
         },
-        pod::{Pod, Property},
+        pod::{Pod, Property, PropertyFlags},
+        support::system::IoFlags,
         utils::{Direction, SpaTypes},
     },
     stream::{Stream, StreamRc, StreamState},
@@ -31,7 +35,10 @@ use pw::{
 
 use crate::{
     capturer::Options,
-    frame::{BGRAFrame, Frame, VideoFrame},
+    frame::{
+        BGRAFrame, DmaBufFrame, DmaBufPlane, DmaBufRelease, Frame, VideoFrame,
+        DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XRGB8888,
+    },
 };
 
 use self::{error::LinCapError, portal::ScreenCastPortal};
@@ -49,10 +56,46 @@ struct ListenerUserData {
     pub tx: mpsc::Sender<Frame>,
     pub format: spa::param::video::VideoInfoRaw,
     warned_bad_buffer: bool,
+    /// The negotiated format carries a modifier: buffers are DMA-BUFs, lent as `Frame::DmaBuf`.
+    dmabuf: bool,
+    /// PipeWire buffers lent out as frames and not yet given back.
+    held: Rc<RefCell<HashSet<usize>>>,
+    /// Where a dropped `DmaBufFrame` names its buffer; the loop requeues it (`release_io`).
+    release_sink: Arc<UnixDatagram>,
+}
+
+/// `SPA_PARAM_Buffers` with the data types the negotiated format needs.
+fn buffers_param(dmabuf: bool) -> Vec<u8> {
+    let types = if dmabuf {
+        1 << spa::sys::SPA_DATA_DmaBuf
+    } else {
+        (1 << spa::sys::SPA_DATA_MemFd) | (1 << spa::sys::SPA_DATA_MemPtr)
+    };
+    let obj = pw::spa::pod::object!(
+        SpaTypes::ObjectParamBuffers,
+        ParamType::Buffers,
+        Property::new(
+            spa::sys::SPA_PARAM_BUFFERS_dataType,
+            pw::spa::pod::Value::Choice(pw::spa::pod::ChoiceValue::Int(pw::spa::utils::Choice(
+                pw::spa::utils::ChoiceFlags::empty(),
+                pw::spa::utils::ChoiceEnum::Flags {
+                    default: types,
+                    flags: vec![],
+                }
+            )))
+        ),
+    );
+    pw::spa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &pw::spa::pod::Value::Object(obj),
+    )
+    .expect("serialize buffers param")
+    .0
+    .into_inner()
 }
 
 fn param_changed_callback(
-    _stream: &Stream,
+    stream: &Stream,
     user_data: &mut ListenerUserData,
     id: u32,
     param: Option<&Pod>,
@@ -75,6 +118,29 @@ fn param_changed_callback(
     if let Err(error) = user_data.format.parse(param) {
         eprintln!("capture: invalid PipeWire video format: {error}");
         STREAM_STATE_CHANGED_TO_ERROR.store(true, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    let flags = user_data.format.flags().bits();
+    if flags & spa::sys::SPA_VIDEO_FLAG_MODIFIER_FIXATION_REQUIRED != 0 {
+        // The compositor allocates, so it fixates the modifier and announces the format again.
+        return;
+    }
+    user_data.dmabuf = flags & spa::sys::SPA_VIDEO_FLAG_MODIFIER != 0;
+    eprintln!(
+        "capture: negotiated {:?} {}x{} as {}",
+        user_data.format.format(),
+        user_data.format.size().width,
+        user_data.format.size().height,
+        if user_data.dmabuf {
+            format!("DMA-BUF (modifier {:#x})", user_data.format.modifier())
+        } else {
+            "shared memory".to_owned()
+        }
+    );
+    let buffers = buffers_param(user_data.dmabuf);
+    let mut params = [Pod::from_bytes(&buffers).unwrap()];
+    if let Err(error) = stream.update_params(&mut params) {
+        eprintln!("capture: setting PipeWire buffer types failed: {error}");
     }
 }
 
@@ -93,7 +159,101 @@ fn state_changed_callback(
     }
 }
 
+/// Lend the newest DMA-BUF buffer out as a frame; requeue every older one right away.
+fn process_dmabuf(stream: &Stream, user_data: &mut ListenerUserData) {
+    let mut newest: *mut pw::sys::pw_buffer = std::ptr::null_mut();
+    loop {
+        let next = unsafe { stream.dequeue_raw_buffer() };
+        if next.is_null() {
+            break;
+        }
+        if !newest.is_null() {
+            unsafe { stream.queue_raw_buffer(newest) };
+        }
+        newest = next;
+    }
+    if newest.is_null() {
+        return;
+    }
+    match describe_dmabuf(newest, &user_data.format) {
+        Ok(mut frame) => {
+            user_data.held.borrow_mut().insert(newest as usize);
+            frame.release = Some(DmaBufRelease {
+                sink: Arc::clone(&user_data.release_sink),
+                buffer: newest as usize,
+            });
+            // A closed receiver drops the frame, which releases the buffer.
+            let _ = user_data.tx.send(Frame::DmaBuf(frame));
+        }
+        Err(error) => {
+            unsafe { stream.queue_raw_buffer(newest) };
+            if !user_data.warned_bad_buffer {
+                user_data.warned_bad_buffer = true;
+                eprintln!("capture: dropping invalid PipeWire DMA-BUF: {error}");
+            }
+        }
+    }
+}
+
+fn describe_dmabuf(
+    buffer: *mut pw::sys::pw_buffer,
+    format: &spa::param::video::VideoInfoRaw,
+) -> Result<DmaBufFrame, String> {
+    let spa_buffer = unsafe { (*buffer).buffer };
+    if spa_buffer.is_null() {
+        return Err("buffer without data".into());
+    }
+    let (n_datas, datas) = unsafe { ((*spa_buffer).n_datas as usize, (*spa_buffer).datas) };
+    if n_datas == 0 || n_datas > 4 || datas.is_null() {
+        return Err(format!("{n_datas} planes"));
+    }
+    let fourcc = match format.format() {
+        VideoFormat::BGRA => DRM_FORMAT_ARGB8888,
+        VideoFormat::BGRx => DRM_FORMAT_XRGB8888,
+        other => return Err(format!("unsupported format {other:?}")),
+    };
+    let mut planes = Vec::with_capacity(n_datas);
+    for i in 0..n_datas {
+        let data = unsafe { &*datas.add(i) };
+        if data.type_ != spa::sys::SPA_DATA_DmaBuf {
+            return Err(format!("plane {i} is not a DMA-BUF (type {})", data.type_));
+        }
+        if data.chunk.is_null() {
+            return Err("missing chunk".into());
+        }
+        let chunk = unsafe { &*data.chunk };
+        if chunk.flags & spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32 != 0 {
+            return Err("corrupted chunk".into());
+        }
+        if data.fd < 0 || chunk.stride <= 0 {
+            return Err(format!("plane {i}: fd {} stride {}", data.fd, chunk.stride));
+        }
+        let fd = unsafe { BorrowedFd::borrow_raw(data.fd as i32) }
+            .try_clone_to_owned()
+            .map_err(|e| format!("dup plane fd: {e}"))?;
+        planes.push(DmaBufPlane {
+            fd,
+            offset: chunk.offset,
+            stride: chunk.stride as u32,
+        });
+    }
+    let size = format.size();
+    Ok(DmaBufFrame {
+        display_time: std::time::SystemTime::now(),
+        width: size.width,
+        height: size.height,
+        fourcc,
+        modifier: format.modifier(),
+        planes,
+        release: None,
+    })
+}
+
 fn process_callback(stream: &Stream, user_data: &mut ListenerUserData) {
+    if user_data.dmabuf {
+        process_dmabuf(stream, user_data);
+        return;
+    }
     // The RAII buffer always requeues, including empty/invalid/error paths.
     let Some(mut buffer) = stream.dequeue_buffer() else {
         return;
@@ -193,10 +353,17 @@ fn pipewire_capturer(
             .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(100)));
     }
 
+    let (release_sink, release_source) = UnixDatagram::pair()?;
+    release_sink.set_nonblocking(true)?;
+    release_source.set_nonblocking(true)?;
+    let held: Rc<RefCell<HashSet<usize>>> = Rc::new(RefCell::new(HashSet::new()));
     let user_data = ListenerUserData {
         tx,
         format: Default::default(),
         warned_bad_buffer: false,
+        dmabuf: false,
+        held: Rc::clone(&held),
+        release_sink: Arc::new(release_sink),
     };
 
     let stream = StreamRc::new(
@@ -214,9 +381,33 @@ fn pipewire_capturer(
         .state_changed(state_changed_callback)
         .param_changed(param_changed_callback)
         .process(process_callback)
+        .remove_buffer({
+            let held = Rc::clone(&held);
+            move |_stream, _data, buffer| {
+                held.borrow_mut().remove(&(buffer as usize));
+            }
+        })
         .register()?;
 
-    let obj = pw::spa::pod::object!(
+    // Frames dropped on another thread name their buffer here; requeue the ones still lent out.
+    let _release_io = mainloop.loop_().add_io(release_source, IoFlags::IN, {
+        let stream = stream.clone();
+        let held = Rc::clone(&held);
+        move |source: &mut UnixDatagram| {
+            let mut bytes = [0u8; std::mem::size_of::<usize>()];
+            while let Ok(n) = source.recv(&mut bytes) {
+                if n != bytes.len() {
+                    continue;
+                }
+                let buffer = usize::from_ne_bytes(bytes);
+                if held.borrow_mut().remove(&buffer) {
+                    unsafe { stream.queue_raw_buffer(buffer as *mut pw::sys::pw_buffer) };
+                }
+            }
+        }
+    });
+
+    let format_obj = || pw::spa::pod::object!(
         pw::spa::utils::SpaTypes::ObjectParamFormat,
         pw::spa::param::ParamType::EnumFormat,
         pw::spa::pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
@@ -263,45 +454,50 @@ fn pipewire_capturer(
         ),
     );
 
-    // Request CPU-mappable buffers. Do not accidentally negotiate DMA-BUF then dereference it.
-    let buffers_obj = pw::spa::pod::object!(
-        SpaTypes::ObjectParamBuffers,
-        ParamType::Buffers,
-        Property::new(
-            spa::sys::SPA_PARAM_BUFFERS_dataType,
-            pw::spa::pod::Value::Choice(pw::spa::pod::ChoiceValue::Int(pw::spa::utils::Choice(
-                pw::spa::utils::ChoiceFlags::empty(),
-                pw::spa::utils::ChoiceEnum::Flags {
-                    default: (1 << spa::sys::SPA_DATA_MemFd) | (1 << spa::sys::SPA_DATA_MemPtr),
-                    flags: vec![],
-                }
-            )))
-        ),
-    );
+    let serialize = |obj: pw::spa::pod::Object| -> Result<Vec<u8>, LinCapError> {
+        Ok(pw::spa::pod::serialize::PodSerializer::serialize(
+            std::io::Cursor::new(Vec::new()),
+            &pw::spa::pod::Value::Object(obj),
+        )?
+        .0
+        .into_inner())
+    };
+    // With `dmabuf`, first offer linear DMA-BUFs (the modifier makes it a DMA-BUF format; the
+    // compositor fixates it), then the same format without one: shared memory. The buffer data
+    // types follow from the format PipeWire settles on (`param_changed_callback`), so a DMA-BUF is
+    // never mapped and dereferenced, nor shared memory handed out as a DMA-BUF.
+    let mut format_values = Vec::new();
+    if options.dmabuf {
+        let mut obj = format_obj();
+        obj.properties.push(Property {
+            key: FormatProperties::VideoModifier.as_raw(),
+            flags: PropertyFlags::from_bits_retain(
+                spa::sys::SPA_POD_PROP_FLAG_MANDATORY | spa::sys::SPA_POD_PROP_FLAG_DONT_FIXATE,
+            ),
+            value: pw::spa::pod::Value::Choice(pw::spa::pod::ChoiceValue::Long(
+                pw::spa::utils::Choice(
+                    pw::spa::utils::ChoiceFlags::empty(),
+                    pw::spa::utils::ChoiceEnum::Enum {
+                        default: DRM_FORMAT_MOD_LINEAR as i64,
+                        alternatives: vec![DRM_FORMAT_MOD_LINEAR as i64],
+                    },
+                ),
+            )),
+        });
+        format_values.push(serialize(obj)?);
+    }
+    format_values.push(serialize(format_obj())?);
 
-    let values: Vec<u8> = pw::spa::pod::serialize::PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &pw::spa::pod::Value::Object(obj),
-    )?
-    .0
-    .into_inner();
-    let buffers_values: Vec<u8> = pw::spa::pod::serialize::PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &pw::spa::pod::Value::Object(buffers_obj),
-    )?
-    .0
-    .into_inner();
-
-    let mut params = [
-        pw::spa::pod::Pod::from_bytes(&values).unwrap(),
-        pw::spa::pod::Pod::from_bytes(&buffers_values).unwrap(),
-    ];
+    let mut params: Vec<&Pod> = format_values
+        .iter()
+        .map(|bytes| Pod::from_bytes(bytes).unwrap())
+        .collect();
 
     stream.connect(
         Direction::Input,
         Some(stream_id),
         pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
-        &mut params,
+        &mut params[..],
     )?;
 
     ready_sender.send(true)?;

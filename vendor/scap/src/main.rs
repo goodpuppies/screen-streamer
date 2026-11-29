@@ -65,6 +65,8 @@ fn main() {
                 Frame::Audio(_) => {
                     continue;
                 }
+                #[allow(unreachable_patterns)]
+                _ => continue,
             }
         };
 

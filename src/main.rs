@@ -25,6 +25,8 @@ mod control_input;
 #[cfg(target_os = "linux")]
 mod kde_window;
 #[cfg(target_os = "linux")]
+mod dmabuf_sink;
+#[cfg(target_os = "linux")]
 mod media_producer;
 
 #[cfg(target_os = "windows")]
@@ -290,6 +292,8 @@ pub(crate) fn capture_options(
 
 enum Next {
   Frame(Option<(Vec<u8>, u32, u32)>),
+  #[cfg(target_os = "linux")]
+  DmaBuf(scap::frame::DmaBufFrame),
   Idle,
 }
 
@@ -327,6 +331,8 @@ impl Capture {
   fn next_frame_within(&mut self, timeout: Duration) -> Result<Next, String> {
     match self {
       Capture::Single(c) => match c.get_next_frame_within(timeout) {
+        #[cfg(target_os = "linux")]
+        Ok(Some(Frame::DmaBuf(frame))) => Ok(Next::DmaBuf(frame)),
         Ok(Some(frame)) => Ok(Next::Frame(bgra_frame(frame))),
         Ok(None) => Ok(Next::Idle),
         Err(e) => Err(e.to_string()),
@@ -340,7 +346,8 @@ impl Capture {
   }
 }
 
-fn open_workspace_capture(fps: u64, token_path: &Path) -> Result<Capture, String> {
+fn open_workspace_capture(fps: u64, token_path: &Path, dmabuf: bool) -> Result<Capture, String> {
+  let _ = dmabuf;
   #[cfg(target_os = "windows")]
   {
     let monitors = windows_workspace::monitor_targets();
@@ -355,7 +362,12 @@ fn open_workspace_capture(fps: u64, token_path: &Path) -> Result<Capture, String
   }
   #[cfg(not(target_os = "windows"))]
   {
-    let opts = capture_options(None, fps, token_path);
+    #[allow(unused_mut)]
+    let mut opts = capture_options(None, fps, token_path);
+    #[cfg(target_os = "linux")]
+    {
+      opts.dmabuf = dmabuf;
+    }
     let capturer = Capturer::build(opts).map_err(|e| format!("Capturer::build failed: {e:?}"))?;
     #[cfg(target_os = "linux")]
     if let Some(token) = capturer.restore_token() {
@@ -393,6 +405,10 @@ struct CaptureConfig {
   id: String,
   target: CaptureTarget,
   frame_port: Option<u16>,
+  /// A consumer listening for DMA-BUF frames (`dmabuf_sink`). Used only without a media socket:
+  /// the encoder publisher needs CPU pixels. Frames the compositor delivers in shared memory
+  /// (it declined DMA-BUF) still go to `frame_port`.
+  frame_dmabuf_socket: Option<String>,
   media_socket: Option<String>,
   fps: u64,
   token_path: PathBuf,
@@ -420,14 +436,19 @@ fn spawn_capture(
   };
 
   #[cfg(target_os = "linux")]
+  let use_dmabuf = cfg.frame_dmabuf_socket.is_some() && cfg.media_socket.is_none();
+  #[cfg(not(target_os = "linux"))]
+  let use_dmabuf = false;
+  #[cfg(target_os = "linux")]
   let mut capture = if let Some(stream) = &kde_stream {
     let mut opts = capture_options(None, cfg.fps, &cfg.token_path);
     opts.pipewire_node_id = Some(stream.node_id);
+    opts.dmabuf = use_dmabuf;
     Capturer::build(opts)
       .map(Capture::Single)
       .map_err(|e| format!("Capturer::build(pipewire) failed: {e:?}"))?
   } else {
-    open_workspace_capture(cfg.fps, &cfg.token_path)?
+    open_workspace_capture(cfg.fps, &cfg.token_path, use_dmabuf)?
   };
 
   // Register job so STOP_CAPTURE / SHUTDOWN can cancel it cleanly.
@@ -453,11 +474,19 @@ fn spawn_capture(
       // On Windows, scap::Capturer holds !Send WinRT/COM pointers and must be created on the
       // capture thread that drives it.
       #[cfg(not(target_os = "linux"))]
-      let mut capture = open_workspace_capture(cfg.fps, &cfg.token_path)?;
+      let mut capture = open_workspace_capture(cfg.fps, &cfg.token_path, use_dmabuf)?;
       let mut socket = match cfg.frame_port {
         Some(port) => Some(
           TcpStream::connect(("127.0.0.1", port))
             .map_err(|e| format!("frame socket connect 127.0.0.1:{port}: {e}"))?,
+        ),
+        None => None,
+      };
+      #[cfg(target_os = "linux")]
+      let mut dmabuf_sink = match cfg.frame_dmabuf_socket.as_deref().filter(|_| use_dmabuf) {
+        Some(path) => Some(
+          dmabuf_sink::DmaBufSink::connect(Path::new(path))
+            .map_err(|e| format!("DMA-BUF frame socket connect {path}: {e}"))?,
         ),
         None => None,
       };
@@ -484,7 +513,25 @@ fn spawn_capture(
         if kde_stream.as_ref().is_some_and(|s| s.is_closed()) {
           break;
         }
+        #[cfg(target_os = "linux")]
+        if let Some(sink) = dmabuf_sink.as_mut() {
+          // Return buffers promptly even while no new frame arrives.
+          sink
+            .collect_acknowledgements()
+            .map_err(|e| format!("DMA-BUF frame consumer: {e}"))?;
+        }
         match capture.next_frame_within(poll_timeout) {
+          #[cfg(target_os = "linux")]
+          Ok(Next::DmaBuf(frame)) => {
+            width = frame.width;
+            height = frame.height;
+            // Dropped (and its buffer returned) when nobody takes it.
+            if let Some(sink) = dmabuf_sink.as_mut() {
+              sink
+                .publish(frame)
+                .map_err(|e| format!("DMA-BUF frame consumer: {e}"))?;
+            }
+          }
           Ok(Next::Idle) => {
             #[cfg(target_os = "linux")]
             if repeats_left > 0 {
@@ -675,6 +722,11 @@ fn main() -> io::Result<()> {
         .get("framePort")
         .and_then(Value::as_u64)
         .map(|p| p as u16);
+      let frame_dmabuf_socket = payload
+        .get("frameDmabufSocket")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
       let media_socket = payload
         .get("mediaSocket")
         .and_then(Value::as_str)
@@ -722,6 +774,7 @@ fn main() -> io::Result<()> {
           id: id.clone(),
           target,
           frame_port,
+          frame_dmabuf_socket,
           media_socket,
           fps,
           token_path,

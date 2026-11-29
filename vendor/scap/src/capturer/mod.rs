@@ -77,6 +77,9 @@ pub struct Options {
     pub restore_token: Option<String>,
     /// Direct PipeWire node ID (e.g. from KDE `zkde_screencast_unstable_v1`), bypassing the portal.
     pub pipewire_node_id: Option<u32>,
+    /// Linux: prefer linear DMA-BUF buffers, delivered as `Frame::DmaBuf` without mapping them.
+    /// The compositor falls back to shared memory (ordinary video frames) if it cannot.
+    pub dmabuf: bool,
 }
 
 /// Screen capturer class

@@ -25,6 +25,12 @@ impl Display for LinCapError {
     }
 }
 
+impl From<std::io::Error> for LinCapError {
+    fn from(e: std::io::Error) -> Self {
+        Self::new(e.to_string())
+    }
+}
+
 impl From<pipewire::Error> for LinCapError {
     fn from(e: pipewire::Error) -> Self {
         Self::new(e.to_string())

@@ -20,6 +20,17 @@ The helper connects to a local TCP receiver. Supported options are `--fps=<1..24
 `--version` exits without starting capture or requesting permissions. On Linux, `--no-input`
 disables uinput setup for capture-only use and isolated tests.
 
+## Zero-copy frames (Linux)
+
+`START_CAPTURE` with `frameDmabufSocket: <path>` lends the compositor's own capture buffers to a
+consumer listening on that AF_UNIX SOCK_SEQPACKET path, with no copy and no CPU mapping: the
+stream asks PipeWire for linear BGRA/BGRx DMA-BUFs, and each frame goes out as a 64-byte
+descriptor with the buffer's fd (`src/dmabuf_sink.rs` documents the wire format). The PipeWire
+buffer stays out of the compositor's hands until the consumer acknowledges it, after its GPU reads
+have finished. If the compositor only offers shared memory, frames go to `framePort` as before.
+It is not used together with `mediaSocket`, whose publisher needs CPU pixels. PetPlay's consumer
+is `classes/ScreenCapturer/dmabufFrameReceiver.ts`.
+
 ## Publishing to the native encoder (Linux)
 
 `--media-socket=<path>` additionally hands every captured frame to a `petplay-media` worker
