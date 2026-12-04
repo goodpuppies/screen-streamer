@@ -19,5 +19,8 @@ gbm = { version = "0.18", default-features = false }
 wayland-client = "0.31"
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+petplay-capture = { path = "capture" }
+
 [workspace]
 members = ["vendor/scap", "capture"]

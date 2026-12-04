@@ -1254,6 +1254,7 @@ dependencies = [
  "gbm",
  "input-linux",
  "libc",
+ "petplay-capture",
  "scap",
  "serde_json",
  "socket2",

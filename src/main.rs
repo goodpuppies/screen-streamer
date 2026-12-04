@@ -75,7 +75,7 @@ fn save_restore_token(path: &Path, token: &str) -> io::Result<()> {
   if let Some(parent) = path.parent() {
     std::fs::create_dir_all(parent)?;
   }
-  let temporary = path.with_extension("tmp");
+  let temporary = path.with_extension(format!("tmp.{}", std::process::id()));
   std::fs::write(&temporary, token)?;
   std::fs::rename(temporary, path)
 }
@@ -346,6 +346,33 @@ impl Capture {
   }
 }
 
+#[cfg(target_os = "windows")]
+fn parse_hwnd(raw: &str) -> Result<isize, String> {
+  let trimmed = raw.trim();
+  if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+    usize::from_str_radix(hex, 16)
+      .map(|v| v as isize)
+      .map_err(|e| format!("invalid window hwnd {raw:?}: {e}"))
+  } else {
+    trimmed
+      .parse::<isize>()
+      .map_err(|e| format!("invalid window hwnd {raw:?}: {e}"))
+  }
+}
+
+#[cfg(target_os = "windows")]
+fn open_window_capture(id: &str, fps: u64, token_path: &Path) -> Result<Capture, String> {
+  let hwnd = parse_hwnd(id)?;
+  windows_workspace::use_physical_pixels();
+  let target = scap::get_all_targets()
+    .into_iter()
+    .find(|t| matches!(t, scap::Target::Window(w) if w.raw_handle.0 as usize == hwnd as usize))
+    .ok_or_else(|| format!("window {id} not found in capturable Windows targets"))?;
+  Capturer::build(capture_options(Some(target), fps, token_path))
+    .map(Capture::Single)
+    .map_err(|e| format!("Capturer::build(window {id}) failed: {e:?}"))
+}
+
 fn open_workspace_capture(fps: u64, token_path: &Path, dmabuf: bool) -> Result<Capture, String> {
   let _ = dmabuf;
   #[cfg(target_os = "windows")]
@@ -381,7 +408,7 @@ enum CaptureTarget {
   Workspace,
   #[cfg(target_os = "linux")]
   Output(String),
-  #[cfg(target_os = "linux")]
+  #[cfg(any(target_os = "linux", target_os = "windows"))]
   Window(String),
 }
 
@@ -487,7 +514,12 @@ fn spawn_capture(
     let reason = (|| -> Result<(), String> {
       // On Windows, scap::Capturer holds !Send WinRT/COM pointers and must be created on the
       // capture thread that drives it.
-      #[cfg(not(target_os = "linux"))]
+      #[cfg(target_os = "windows")]
+      let mut capture = match &cfg.target {
+        CaptureTarget::Window(id) => open_window_capture(id, cfg.fps, &cfg.token_path)?,
+        _ => open_workspace_capture(cfg.fps, &cfg.token_path, use_dmabuf)?,
+      };
+      #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
       let mut capture = open_workspace_capture(cfg.fps, &cfg.token_path, use_dmabuf)?;
       let mut socket = match cfg.frame_port {
         Some(port) => Some(
@@ -702,7 +734,29 @@ fn main() -> io::Result<()> {
         .collect();
       Ok(Value::Array(arr))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+      petplay_capture::windows::use_physical_pixels();
+      let arr: Vec<Value> = petplay_capture::windows::windows()
+        .into_iter()
+        .map(|w| {
+          json!({
+            "id": format!("0x{:x}", w.handle as usize),
+            "title": w.title,
+            "app": w.app,
+            "pid": w.pid,
+            "x": w.x,
+            "y": w.y,
+            "width": w.width,
+            "height": w.height,
+            "minimized": w.minimized,
+            "active": w.active,
+          })
+        })
+        .collect();
+      Ok(Value::Array(arr))
+    }
+    #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
     Ok(Value::Array(Vec::new()))
   });
 
@@ -716,7 +770,17 @@ fn main() -> io::Result<()> {
       kde_window::focus_window(id)?;
       Ok(Value::Bool(true))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+      let id = payload
+        .get("window")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "FOCUSWINDOW needs {window}".to_owned())?;
+      let hwnd = parse_hwnd(id)?;
+      petplay_capture::windows::focus_window(hwnd);
+      Ok(Value::Bool(true))
+    }
+    #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
     {
       let _ = payload;
       Ok(Value::Bool(true))
@@ -776,7 +840,7 @@ fn main() -> io::Result<()> {
             .ok_or_else(|| "output capture needs target.output".to_owned())?;
           CaptureTarget::Output(name.to_owned())
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         "window" => {
           let win = target_obj
             .and_then(|t| t.get("window"))
